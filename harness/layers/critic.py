@@ -73,6 +73,36 @@ from __future__ import annotations
 from harness.middleware import Middleware
 
 
+def _source_for_quote(text, ctx):
+    """Find a fully observed source line containing this exact quotation."""
+    if ctx.corpus is None or not text:
+        return None
+    for doc in ctx.corpus.docs:
+        if doc.body in ctx.observed_text and any(text in line for line in doc.body.splitlines()):
+            return doc
+    return None
+
+
+def _trim_to_observed_quote(text, ctx):
+    """Trim only at the edges until the model's substring quotes a line.
+
+    Case differences at the first character or connector words can prevent
+    an otherwise verbatim clause from matching. Trimming remains a substring
+    of the model's original claim, preserving provenance.
+    """
+    value = text.strip()
+    max_trim = min(32, max(0, len(value) - 20))
+    for removed in range(max_trim + 1):
+        for left in range(removed + 1):
+            right = removed - left
+            candidate = value[left:len(value) - right if right else None]
+            if len(candidate) >= 20:
+                source = _source_for_quote(candidate, ctx)
+                if source is not None:
+                    return candidate, source
+    return None
+
+
 class Critic(Middleware):
     """Xoá những gì bằng chứng không đỡ; abstain khi không còn gì."""
 
@@ -91,4 +121,39 @@ class Critic(Middleware):
         #     claims = [], citations = [], và viết lại "answer" nói rõ là
         #     không đủ căn cứ.
         #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+        kept = []
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                continue
+            text = claim["text"]
+            if ctx.saw(text):
+                kept.append(claim)
+                continue
+            matches = []
+            for separator in (" và ", "; "):
+                start = 0
+                while True:
+                    index = text.find(separator, start)
+                    if index < 0:
+                        break
+                    left = _trim_to_observed_quote(text[:index], ctx)
+                    right = _trim_to_observed_quote(text[index + len(separator):], ctx)
+                    if (left and right and left[1].doc_id != right[1].doc_id):
+                        matches.append((left, right))
+                    start = index + 1
+            if matches:
+                left, right = max(matches, key=lambda pair: len(pair[0][0]) + len(pair[1][0]))
+                for part, source in (left, right):
+                    kept.append({**claim, "text": part, "doc_id": source.doc_id})
+                report["abstain"] = True
+                continue
+        report["claims"] = kept
+        report["citations"] = sorted({c["doc_id"] for c in kept if isinstance(c.get("doc_id"), str)})
+        if not kept:
+            report["abstain"] = True
+            report["citations"] = []
+            report["answer"] = "Không đủ căn cứ trong các tài liệu đã quan sát để trả lời."
+        return report

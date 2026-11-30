@@ -62,6 +62,11 @@ from __future__ import annotations
 from harness.middleware import Middleware
 
 
+def _quotes_line(text: str, body: str) -> bool:
+    """A claim may be a trimmed substring of one source line."""
+    return bool(text) and any(text in line for line in body.splitlines())
+
+
 class CitationChecker(Middleware):
     """Trỏ mỗi claim về đúng tài liệu thật sự chứa câu đó."""
 
@@ -80,4 +85,20 @@ class CitationChecker(Middleware):
         #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
         #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
         #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+        observed = ctx.observed_text
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                continue
+            text = claim["text"]
+            doc = ctx.corpus.get(claim.get("doc_id"))
+            if doc is not None and _quotes_line(text, doc.body):
+                continue
+            for candidate in ctx.corpus.docs:
+                if candidate.body in observed and _quotes_line(text, candidate.body):
+                    claim["doc_id"] = candidate.doc_id
+                    break
+        report["citations"] = sorted({c["doc_id"] for c in claims if isinstance(c, dict) and isinstance(c.get("doc_id"), str)})
+        return report
